@@ -43,7 +43,7 @@ is? Turn on the `uuid` feature and pass them straight to `get_primary_service`
 and the rest:
 
 ```toml
-webbluetooth = { version = "0.0.5", features = ["uuid"] }
+webbluetooth = { version = "0.0.6", features = ["uuid"] }
 ```
 
 ## Start here
@@ -805,7 +805,7 @@ import from `webbluetooth::public`:
 
 ```toml
 [dependencies]
-webbluetooth = { version = "0.0.5", features = ["public"] }
+webbluetooth = { version = "0.0.6", features = ["public"] }
 ```
 
 Native extensions are opt-in. The `classic` feature enables Bluetooth Classic
@@ -824,7 +824,7 @@ since RFCOMM on a Mac is IOBluetooth's: by address through
 
 ```toml
 [dependencies]
-webbluetooth = { version = "0.0.5", features = ["public", "rfcomm"] }
+webbluetooth = { version = "0.0.6", features = ["public", "rfcomm"] }
 ```
 
 `BluetoothDevice::mtu()` reports the negotiated ATT MTU. Where the platform

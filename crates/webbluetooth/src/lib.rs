@@ -483,6 +483,10 @@ pub struct Bluetooth {
     chooser: Arc<dyn DeviceChooser>,
 }
 
+/// The process-wide session: [`Bluetooth::shared`], or what
+/// [`Bluetooth::set_shared`] put there first.
+static SHARED: std::sync::OnceLock<Bluetooth> = std::sync::OnceLock::new();
+
 impl Bluetooth {
     /// Query full SDP service records from a Linux Classic peer.
     #[cfg(all(feature = "rfcomm", target_os = "linux", not(feature = "linux-hci")))]
@@ -797,8 +801,37 @@ impl Bluetooth {
     /// # let _ = bluetooth;
     /// ```
     pub fn shared() -> Self {
-        static SHARED: std::sync::OnceLock<Bluetooth> = std::sync::OnceLock::new();
         SHARED.get_or_init(Self::new).clone()
+    }
+
+    /// Make `bluetooth` the session [`Bluetooth::shared`] hands out, before
+    /// anything has asked for it.
+    ///
+    /// `shared` opens a plain session, with no restoration, no grant store and
+    /// the default chooser. A program that wants one of those, but also
+    /// uses a library that reaches for `shared`, installs its own here at
+    /// startup, and both then use the same radio, grants and connections. The
+    /// usual case is iOS state restoration, which has to be on the manager
+    /// from its creation for the system to relaunch the app for its
+    /// peripherals:
+    ///
+    /// ```no_run
+    /// # use webbluetooth::{Bluetooth, Restoration, chooser::FirstMatch};
+    /// # fn example() -> webbluetooth::Result<()> {
+    /// let restoring = Bluetooth::with_restoration(Restoration::new("com.example.headset"), FirstMatch::default());
+    /// let _ = Bluetooth::set_shared(restoring);
+    /// // … later, anywhere, the restoring session:
+    /// let bluetooth = Bluetooth::shared();
+    /// # let _ = bluetooth;
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// Returns the session back, unused, if one is shared already (`shared`
+    /// was called first, or `set_shared` was): a process has exactly one.
+    ///
+    /// Not part of Web Bluetooth.
+    pub fn set_shared(bluetooth: Bluetooth) -> std::result::Result<(), Bluetooth> {
+        SHARED.set(bluetooth)
     }
 
     /// Open the default adapter with a specific chooser.

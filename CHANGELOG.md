@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.0.6 — 2026-12-07
+
+### Added
+
+- `Bluetooth::set_shared`: makes a configured session the one `Bluetooth::shared` hands out, if
+  set before anything has asked for it. `shared` always opened a plain session, so a program
+  whose libraries reach for `shared` could not have state restoration (`with_restoration`), a
+  grant store or its own chooser on the session they use. On iOS that meant no relaunch for the
+  app's peripherals.
+
+### Fixed
+
+- Windows: connecting failed within a millisecond of a scan finding the device, every time, when
+  the connect ran on a thread with no COM apartment (`CO_E_NOTINITIALIZED`). The backend joined
+  the multi-threaded apartment only on the thread that created it, which an async executor does
+  not keep you on. A process-wide MTA usage count (`CoIncrementMTAUsage`) now makes every thread
+  a legal caller, which is what `windows-rs` (and so btleplug) does. Seen with a Muse 2 on
+  Windows 11 (NeuroSkill-com/skill#112).
+- Windows: service and characteristic discovery ask the device (`BluetoothCacheMode.Uncached`)
+  instead of Windows' cached copy of it, as btleplug and SimpleBLE do.
+
 ## 0.0.5 — 2026-11-16
 
 ### Fixed

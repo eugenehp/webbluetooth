@@ -765,6 +765,16 @@ pub mod slots {
         pub const TIMESTAMP: usize = 9;
         pub const ADVERTISEMENT: usize = 10;
     }
+    /// `IBluetoothLEAdvertisementReceivedEventArgs2` (Windows 10 2004 and later)
+    pub mod ibluetooth_leadvertisement_received_event_args2 {
+        pub const BLUETOOTH_ADDRESS_TYPE: usize = 6;
+        pub const TRANSMIT_POWER_LEVEL_IN_D_BM: usize = 7;
+        pub const IS_ANONYMOUS: usize = 8;
+        pub const IS_CONNECTABLE: usize = 9;
+        pub const IS_SCANNABLE: usize = 10;
+        pub const IS_DIRECTED: usize = 11;
+        pub const IS_SCAN_RESPONSE: usize = 12;
+    }
     /// `IBluetoothLEAdvertisementWatcher`
     pub mod ibluetooth_leadvertisement_watcher {
         pub const MIN_SAMPLING_INTERVAL: usize = 6;

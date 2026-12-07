@@ -120,6 +120,9 @@ pub struct RestoredScan {
 /// What this backend needs to reach a device.
 struct DeviceData {
     address: u64,
+    /// `BluetoothAddressType` from the advertisement (0 public, 1 random),
+    /// when the device was seen advertising on a Windows new enough to say.
+    address_type: Option<i32>,
     /// `BluetoothLEDevice`, once resolved.
     device: Option<ComPtr>,
     /// Services discovered on connect; WinRT caches them behind the same call,
@@ -130,6 +133,7 @@ struct DeviceData {
 /// The last thing an advertisement said about a device.
 struct Sighting {
     address: u64,
+    address_type: Option<i32>,
     name: Option<String>,
     rssi: i32,
     at: std::time::Instant,
@@ -230,9 +234,21 @@ impl Inner {
 
     /// Await a WinRT operation, given the signature of what it returns.
     async fn await_operation(&self, operation: ComPtr, result: Signature) -> Result<ComPtr> {
+        self.await_operation_opt(operation, result)
+            .await?
+            .ok_or_else(|| Error::Network("the operation reported no result".into()))
+    }
+
+    /// [`Self::await_operation`], with a null result — which some operations
+    /// use for "nothing there" — as `None` rather than an error.
+    async fn await_operation_opt(
+        &self,
+        operation: ComPtr,
+        result: Signature,
+    ) -> Result<Option<ComPtr>> {
         let (tx, rx) = oneshot::channel();
         let sender = Mutex::new(Some(tx));
-        let attached = ble::on_completed(&operation, result, move |value| {
+        let attached = ble::on_completed_hr(&operation, result, move |value| {
             if let Ok(mut guard) = sender.lock() {
                 if let Some(tx) = guard.take() {
                     let _ = tx.send(value);
@@ -250,7 +266,13 @@ impl Inner {
             .await
             .map_err(|_| Error::Aborted("the operation was cancelled".into()))?;
         drop(held);
-        value.ok_or_else(|| Error::Network("the operation reported no result".into()))
+        match value {
+            Ok(value) => Ok(value),
+            Err(hr) => Err(Error::Network(format!(
+                "the operation failed: {}",
+                crate::winrt::describe_hresult(hr)
+            ))),
+        }
     }
 
     // ── Scanning ────────────────────────────────────────────────────────────
@@ -350,12 +372,12 @@ impl Inner {
             || {},
         )
         .await?;
-        let Some((address, name)) = self
+        let Some((address, address_type, name)) = self
             .sightings
             .lock()
             .unwrap()
             .get(&id)
-            .map(|s| (s.address, s.name.clone()))
+            .map(|s| (s.address, s.address_type, s.name.clone()))
         else {
             return Err(Error::NotFound(format!(
                 "the chooser returned {id:?}, which was not among the devices it was offered"
@@ -369,6 +391,7 @@ impl Inner {
             false,
             DeviceData {
                 address,
+                address_type,
                 device: None,
                 services: Vec::new(),
             },
@@ -387,6 +410,18 @@ impl Inner {
             return;
         };
         let rssi = ble::get_i16(args, ev::RAW_SIGNAL_STRENGTH_IN_D_BM).unwrap_or(127) as i32;
+        // Public or random, which connecting by address needs to be told: a
+        // random address looked up as public finds nothing. Unknown before
+        // Windows 10 2004, where the interface is missing.
+        let address_type = args
+            .cast(interfaces::I_BLUETOOTH_LE_ADVERTISEMENT_RECEIVED_EVENT_ARGS2)
+            .and_then(|args2| {
+                ble::get_i32(
+                    &args2,
+                    slots::ibluetooth_leadvertisement_received_event_args2::BLUETOOTH_ADDRESS_TYPE,
+                )
+            })
+            .filter(|t| *t == ADDRESS_TYPE_PUBLIC || *t == ADDRESS_TYPE_RANDOM);
 
         let mut name = None;
         let mut service_uuids = Vec::new();
@@ -428,6 +463,7 @@ impl Inner {
             id.clone(),
             Sighting {
                 address,
+                address_type,
                 name: name.clone(),
                 rssi,
                 at: std::time::Instant::now(),
@@ -571,11 +607,10 @@ impl Inner {
     // no "list the radios" method.
 
     pub async fn adapters(&self) -> Result<Vec<webbluetooth_core::AdapterInfo>> {
-        let statics = ble::statics(
+        let statics = ble::statics_or_err(
             classes::BLUETOOTH_ADAPTER,
             interfaces::I_BLUETOOTH_ADAPTER_STATICS,
-        )
-        .ok_or(Error::NotAvailable(Availability::Unsupported))?;
+        )?;
 
         let selector = ble::get_string(
             &statics,
@@ -643,11 +678,10 @@ impl Inner {
 
     /// `DeviceInformation.FindAllAsync(selector)`.
     async fn find_all(&self, selector: &str) -> Result<ComPtr> {
-        let statics = ble::statics(
+        let statics = ble::statics_or_err(
             classes::DEVICE_INFORMATION,
             interfaces::I_DEVICE_INFORMATION_STATICS,
-        )
-        .ok_or(Error::NotAvailable(Availability::Unsupported))?;
+        )?;
         // The raw out-parameter is confined to this block. A bare
         // `*mut c_void` alive across an await makes the whole future
         // `!Send` — `ComPtr` is `Send`, the pointer it is built from is not.
@@ -775,12 +809,13 @@ impl Inner {
     ) -> Result<String> {
         let address = ble::parse_address(id)
             .ok_or_else(|| Error::NotFound(format!("{id:?} is not a Bluetooth address")))?;
-        let name = self
+        let (name, address_type) = self
             .sightings
             .lock()
             .unwrap()
             .get(id)
-            .and_then(|s| s.name.clone());
+            .map(|s| (s.name.clone(), s.address_type))
+            .unwrap_or_default();
         self.devices.insert(
             id,
             name,
@@ -788,6 +823,7 @@ impl Inner {
             false,
             DeviceData {
                 address,
+                address_type,
                 device: None,
                 services: Vec::new(),
             },
@@ -841,38 +877,18 @@ impl Inner {
         if self.is_connected(id) {
             return Ok(());
         }
-        let address = self.devices.get(id, |d| d.inner.address)?;
-
-        let statics = ble::statics(
-            classes::BLUETOOTH_LE_DEVICE,
-            interfaces::I_BLUETOOTH_LE_DEVICE_STATICS,
-        )
-        .ok_or(Error::NotAvailable(Availability::Unsupported))?;
-
-        // The raw out-parameter is confined to this block. A bare
-        // `*mut c_void` alive across an await makes the whole future
-        // `!Send` — `ComPtr` is `Send`, the pointer it is built from is not.
-        let operation = {
-            let mut operation: *mut std::ffi::c_void = std::ptr::null_mut();
-            let hr = unsafe {
-                let f: unsafe extern "system" fn(
-                    *mut std::ffi::c_void,
-                    u64,
-                    *mut *mut std::ffi::c_void,
-                ) -> i32 = statics
-                    .method(slots::ibluetooth_ledevice_statics::FROM_BLUETOOTH_ADDRESS_ASYNC);
-                f(statics.as_raw(), address, &mut operation)
-            };
-            (crate::com::succeeded(hr))
-                .then(|| unsafe { ComPtr::adopt(operation) })
-                .flatten()
-        }
-        .ok_or_else(|| Error::Network("FromBluetoothAddressAsync was refused".into()))?;
+        let (address, address_type) =
+            self.devices.get(id, |d| (d.inner.address, d.inner.address_type))?;
+        let operation = from_bluetooth_address(address, address_type)?;
 
         let device = self
-            .await_operation(operation, class_signature(classes::BLUETOOTH_LE_DEVICE))
+            .await_operation_opt(operation, class_signature(classes::BLUETOOTH_LE_DEVICE))
             .await
-            .map_err(|_| Error::Network(format!("no device at {id}")))?;
+            .map_err(|e| Error::Network(format!("opening the device at {id}: {e}")))?
+            // A null result: Windows has no device at that address.
+            .ok_or_else(|| {
+                Error::NotFound(format!("Windows knows no Bluetooth LE device at {id}"))
+            })?;
 
         // WinRT has no Connect; discovering services is what opens the link.
         let services = self.discover(&device).await?;
@@ -943,18 +959,24 @@ impl Inner {
         // `!Send` — `ComPtr` is `Send`, the pointer it is built from is not.
         let operation = {
             let mut operation: *mut std::ffi::c_void = std::ptr::null_mut();
+            // Uncached, as btleplug and SimpleBLE ask: the cached form can
+            // answer from a stale table, or report the device unreachable
+            // without trying, and the device this is called for has just been
+            // asked to connect.
             let hr = unsafe {
                 let f: unsafe extern "system" fn(
                     *mut std::ffi::c_void,
+                    i32,
                     *mut *mut std::ffi::c_void,
-                ) -> i32 = device.method(slots::ibluetooth_ledevice3::GET_GATT_SERVICES_ASYNC);
-                f(device.as_raw(), &mut operation)
+                ) -> i32 = device
+                    .method(slots::ibluetooth_ledevice3::GET_GATT_SERVICES_WITH_CACHE_MODE_ASYNC);
+                f(device.as_raw(), BLUETOOTH_CACHE_MODE_UNCACHED, &mut operation)
             };
             (crate::com::succeeded(hr))
                 .then(|| unsafe { ComPtr::adopt(operation) })
                 .flatten()
         }
-        .ok_or_else(|| Error::Network("GetGattServicesAsync was refused".into()))?;
+        .ok_or_else(|| Error::Network("GetGattServicesWithCacheModeAsync was refused".into()))?;
 
         let result = self
             .await_operation(
@@ -1103,20 +1125,22 @@ impl Inner {
         // `!Send` — `ComPtr` is `Send`, the pointer it is built from is not.
         let operation = {
             let mut operation: *mut std::ffi::c_void = std::ptr::null_mut();
+            // Uncached for the reason service discovery is.
             let hr = unsafe {
                 let f: unsafe extern "system" fn(
                     *mut std::ffi::c_void,
+                    i32,
                     *mut *mut std::ffi::c_void,
                 ) -> i32 = service
                     .object()
-                    .method(slots::igatt_device_service3::GET_CHARACTERISTICS_ASYNC);
-                f(service.object().as_raw(), &mut operation)
+                    .method(slots::igatt_device_service3::GET_CHARACTERISTICS_WITH_CACHE_MODE_ASYNC);
+                f(service.object().as_raw(), BLUETOOTH_CACHE_MODE_UNCACHED, &mut operation)
             };
             (crate::com::succeeded(hr))
                 .then(|| unsafe { ComPtr::adopt(operation) })
                 .flatten()
         }
-        .ok_or_else(|| Error::Network("GetCharacteristicsAsync was refused".into()))?;
+        .ok_or_else(|| Error::Network("GetCharacteristicsWithCacheModeAsync was refused".into()))?;
 
         let result = self
             .await_operation(
@@ -1675,6 +1699,63 @@ impl Inner {
     }
 }
 
+/// Start `BluetoothLEDevice.FromBluetoothAddressAsync`, with the address type
+/// when it is known.
+///
+/// The type-less form looks the address up as public; a device advertising
+/// from a random address is then not found. The advertisement says which it
+/// is, and the typed overload (`IBluetoothLEDeviceStatics2`) takes it.
+fn from_bluetooth_address(address: u64, address_type: Option<i32>) -> Result<ComPtr> {
+    // The raw out-parameter is confined to this function, which does not
+    // await: a bare `*mut c_void` alive across an await makes the future
+    // `!Send`.
+    let mut operation: *mut std::ffi::c_void = std::ptr::null_mut();
+    let (hr, call) = match address_type {
+        Some(address_type) => {
+            let statics = ble::statics_or_err(
+                classes::BLUETOOTH_LE_DEVICE,
+                interfaces::I_BLUETOOTH_LE_DEVICE_STATICS2,
+            )?;
+            let hr = unsafe {
+                let f: unsafe extern "system" fn(
+                    *mut std::ffi::c_void,
+                    u64,
+                    i32,
+                    *mut *mut std::ffi::c_void,
+                ) -> i32 = statics.method(
+                    slots::ibluetooth_ledevice_statics2::FROM_BLUETOOTH_ADDRESS_WITH_BLUETOOTH_ADDRESS_TYPE_ASYNC,
+                );
+                f(statics.as_raw(), address, address_type, &mut operation)
+            };
+            (hr, "FromBluetoothAddressAsync (with address type)")
+        }
+        None => {
+            let statics = ble::statics_or_err(
+                classes::BLUETOOTH_LE_DEVICE,
+                interfaces::I_BLUETOOTH_LE_DEVICE_STATICS,
+            )?;
+            let hr = unsafe {
+                let f: unsafe extern "system" fn(
+                    *mut std::ffi::c_void,
+                    u64,
+                    *mut *mut std::ffi::c_void,
+                ) -> i32 = statics
+                    .method(slots::ibluetooth_ledevice_statics::FROM_BLUETOOTH_ADDRESS_ASYNC);
+                f(statics.as_raw(), address, &mut operation)
+            };
+            (hr, "FromBluetoothAddressAsync")
+        }
+    };
+    if !crate::com::succeeded(hr) {
+        return Err(Error::Network(format!(
+            "{call} was refused: {}",
+            crate::winrt::describe_hresult(hr)
+        )));
+    }
+    unsafe { ComPtr::adopt(operation) }
+        .ok_or_else(|| Error::Network(format!("{call} returned no operation")))
+}
+
 /// Call a no-argument method that returns an `IAsyncOperation`.
 fn invoke_async(object: &ComPtr, slot: usize) -> Option<ComPtr> {
     let mut operation: *mut std::ffi::c_void = std::ptr::null_mut();
@@ -1711,6 +1792,13 @@ fn read_guid_vector(vector: &ComPtr) -> Vec<Guid> {
         })
         .collect()
 }
+
+/// `BluetoothAddressType.Public` and `.Random`.
+const ADDRESS_TYPE_PUBLIC: i32 = 0;
+const ADDRESS_TYPE_RANDOM: i32 = 1;
+
+/// `BluetoothCacheMode.Uncached`: ask the device, not Windows' copy of it.
+const BLUETOOTH_CACHE_MODE_UNCACHED: i32 = 1;
 
 /// Turn a `GattCommunicationStatus` into the spec's vocabulary.
 fn gatt_error(what: &str, status: i32) -> Error {

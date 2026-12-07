@@ -54,6 +54,24 @@ pub fn statics(class: classes::Class, iid: Guid) -> Option<ComPtr> {
     activation_factory(class.0, iid)
 }
 
+/// [`statics`], as an error naming the class and the `HRESULT` when it fails.
+pub fn statics_or_err(class: classes::Class, iid: Guid) -> webbluetooth_core::Result<ComPtr> {
+    const REGDB_E_CLASSNOTREG: Hresult = 0x8004_0154_u32 as Hresult;
+    crate::winrt::activation_factory_hr(class.0, iid).map_err(|hr| {
+        // A class this Windows does not have is the one honest
+        // "unsupported"; anything else is a failure worth its code.
+        if hr == REGDB_E_CLASSNOTREG {
+            webbluetooth_core::Error::NotAvailable(webbluetooth_core::Availability::Unsupported)
+        } else {
+            webbluetooth_core::Error::Network(format!(
+                "could not reach {}: {}",
+                class.0,
+                crate::winrt::describe_hresult(hr)
+            ))
+        }
+    })
+}
+
 // ── Reading properties ──────────────────────────────────────────────────────
 
 /// A property returning another object.
@@ -213,6 +231,18 @@ pub fn on_completed(
     result: Signature,
     then: impl FnOnce(Option<ComPtr>) + Send + 'static,
 ) -> bool {
+    on_completed_hr(operation, result, move |r| then(r.ok().flatten()))
+}
+
+/// [`on_completed`], with the `HRESULT` the operation failed with — what
+/// `GetResults` returns for an operation that ended in error — rather than a
+/// bare `None`. `Ok(None)` is an operation that succeeded with a null result,
+/// as `FromBluetoothAddressAsync` does for an address Windows knows nothing of.
+pub fn on_completed_hr(
+    operation: &ComPtr,
+    result: Signature,
+    then: impl FnOnce(Result<Option<ComPtr>, Hresult>) + Send + 'static,
+) -> bool {
     // The handler is a Fn but fires once; this is what lets it own a FnOnce.
     let once = Mutex::new(Some(then));
 
@@ -224,8 +254,8 @@ pub fn on_completed(
             // `sender` is the completed operation, borrowed — GetResults does not
             // consume it, so it must not be adopted.
             let mut value: *mut c_void = std::ptr::null_mut();
-            let ok = if sender.is_null() {
-                false
+            let hr = if sender.is_null() {
+                crate::com::E_POINTER
             } else {
                 unsafe {
                     let vtable = *(sender as *const *const *const c_void);
@@ -233,13 +263,13 @@ pub fn on_completed(
                         std::mem::transmute_copy(
                             &*vtable.add(slots::iasync_operation::GET_RESULTS),
                         );
-                    succeeded(f(sender, &mut value))
+                    f(sender, &mut value)
                 }
             };
-            then(if ok {
-                unsafe { ComPtr::adopt(value) }
+            then(if succeeded(hr) {
+                Ok(unsafe { ComPtr::adopt(value) })
             } else {
-                None
+                Err(hr)
             });
         });
 
