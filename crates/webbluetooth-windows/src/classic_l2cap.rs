@@ -12,17 +12,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use webbluetooth_core::classic::ClassicPsm;
 use webbluetooth_core::l2cap::{ChannelSink, Closed};
+use windows_sys::Win32::Devices::Bluetooth::SOCKADDR_BTH;
 
 const AF_BTH: i32 = 32;
 const BTPROTO_L2CAP: i32 = 0;
 
-#[repr(C)]
-struct SockAddrBth {
-    address_family: u16,
-    bt_addr: u64,
-    service_class_id: windows_sys::core::GUID,
-    port: u32,
-}
+// `ws2bth.h` declares this with 1-byte packing, so `btAddr` sits at offset 2.
+const _: () = assert!(std::mem::size_of::<SOCKADDR_BTH>() == 30);
 
 /// An open Windows Bluetooth Classic L2CAP channel.
 pub struct Channel {
@@ -56,10 +52,10 @@ impl Channel {
             ));
         }
         let socket = unsafe { std::net::TcpStream::from_raw_socket(raw as RawSocket) };
-        let address = SockAddrBth {
-            address_family: AF_BTH as u16,
-            bt_addr,
-            service_class_id: unsafe { std::mem::zeroed() },
+        let address = SOCKADDR_BTH {
+            addressFamily: AF_BTH as u16,
+            btAddr: bt_addr,
+            serviceClassId: unsafe { std::mem::zeroed() },
             port: psm.get() as u32,
         };
         let connected = unsafe {
@@ -223,10 +219,10 @@ pub fn listen(psm: ClassicPsm) -> webbluetooth_core::Result<ClassicL2capListener
         )));
     }
     let socket = unsafe { std::net::TcpStream::from_raw_socket(raw as RawSocket) };
-    let address = SockAddrBth {
-        address_family: AF_BTH as u16,
-        bt_addr: 0,
-        service_class_id: unsafe { std::mem::zeroed() },
+    let address = SOCKADDR_BTH {
+        addressFamily: AF_BTH as u16,
+        btAddr: 0,
+        serviceClassId: unsafe { std::mem::zeroed() },
         port: psm.get() as u32,
     };
     let bind_result = unsafe {

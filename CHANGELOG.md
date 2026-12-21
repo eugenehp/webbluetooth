@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Windows: Bluetooth Classic RFCOMM and L2CAP connects failed with `WSAEADDRNOTAVAIL` (10049).
+  Our copy of `SOCKADDR_BTH` was laid out with C alignment, but `ws2bth.h` packs it to 1 byte, so
+  Winsock read `btAddr` from padding six bytes early, and `port` and `serviceClassId` were also
+  misplaced. Listening was affected the same way. The backend now uses the packed `SOCKADDR_BTH`
+  from `windows-sys`. The address byte order was already right (#1).
+
 ## 0.0.6 — 2026-12-07
 
 ### Added
