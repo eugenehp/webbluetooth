@@ -107,6 +107,16 @@ impl SdpServiceRecord {
     }
 }
 
+/// Build a record from attributes a platform has already decoded, as
+/// IOBluetooth hands them over.
+impl FromIterator<(u16, SdpDataElement)> for SdpServiceRecord {
+    fn from_iter<I: IntoIterator<Item = (u16, SdpDataElement)>>(attributes: I) -> Self {
+        Self {
+            attributes: attributes.into_iter().collect(),
+        }
+    }
+}
+
 impl SdpDataElement {
     fn as_sequence(&self) -> Option<&[Self]> {
         match self {

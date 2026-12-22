@@ -8,6 +8,8 @@
 //! ```text
 //!   AUTH EXTERNAL <uid, in ASCII, hex-encoded>
 //!   OK <server guid>
+//!   NEGOTIATE_UNIX_FD
+//!   AGREE_UNIX_FD
 //!   BEGIN
 //! ```
 //!
@@ -282,6 +284,16 @@ impl Connection {
             w.flush()?;
             let line = read_line(&mut r)?;
             if line.starts_with("OK") {
+                // The bus forwards file descriptors only to a client that
+                // asked for them here, and BlueZ hands over profile
+                // connections and acquired characteristics as descriptors.
+                // A bus that cannot pass them answers ERROR; go on without.
+                w.write_all(b"NEGOTIATE_UNIX_FD\r\n")?;
+                w.flush()?;
+                let reply = read_line(&mut r)?;
+                if reply != "AGREE_UNIX_FD" && !reply.starts_with("ERROR") {
+                    return Err(Error::Auth(reply));
+                }
                 w.write_all(b"BEGIN\r\n")?;
                 w.flush()?;
                 return Ok(());

@@ -419,6 +419,13 @@ pub use rfcomm::RfcommListener;
 pub use rfcomm::RfcommListener;
 #[cfg(all(feature = "rfcomm", target_os = "windows"))]
 pub use rfcomm::RfcommListener;
+/// What [`Bluetooth::register_classic_profile`] returns, and the connections it yields.
+#[cfg(all(
+    any(feature = "rfcomm", feature = "classic-l2cap"),
+    target_os = "linux",
+    not(feature = "linux-hci")
+))]
+pub use webbluetooth_linux::classic_profile::{ProfileChannel, ProfileRegistration};
 pub use timer::{sleep, timeout};
 #[cfg(all(feature = "profiles", feature = "classic-l2cap", target_os = "linux"))]
 pub use webbluetooth_linux::a2dp::A2dpSession;
@@ -488,7 +495,11 @@ pub struct Bluetooth {
 static SHARED: std::sync::OnceLock<Bluetooth> = std::sync::OnceLock::new();
 
 impl Bluetooth {
-    /// Query full SDP service records from a Linux Classic peer.
+    /// Query the SDP service records of a Classic peer (`"AA:BB:CC:DD:EE:FF"`) that
+    /// mention `service`, as an SDP service search does.
+    ///
+    /// What finds the channel or PSM a peer serves a profile on, for
+    /// [`Self::open_rfcomm_channel`]. The device need not be paired.
     #[cfg(all(feature = "rfcomm", target_os = "linux", not(feature = "linux-hci")))]
     pub async fn query_sdp(
         &self,
@@ -496,6 +507,23 @@ impl Bluetooth {
         service: BluetoothUuid,
     ) -> Result<Vec<SdpServiceRecord>> {
         webbluetooth_linux::sdp::query(address, service).map_err(Error::Network)
+    }
+
+    /// Query the SDP service records of a Classic peer (`"AA:BB:CC:DD:EE:FF"`) that
+    /// mention `service`, as an SDP service search does.
+    ///
+    /// What finds the channel a peer serves a profile on, for
+    /// [`Self::open_rfcomm_channel`]. The device need not be paired. The completion
+    /// arrives on the main thread's run loop, which has to be turning; see
+    /// [`run_with_main_run_loop`].
+    #[cfg(all(feature = "apple-classic", target_os = "macos"))]
+    pub async fn query_sdp(
+        &self,
+        address: &str,
+        service: BluetoothUuid,
+    ) -> Result<Vec<SdpServiceRecord>> {
+        let target = webbluetooth_apple::classic::Target::Address(address.to_owned());
+        webbluetooth_apple::sdp::query(target, service).await
     }
 
     /// The Bluetooth Classic devices paired with this Mac.
@@ -540,6 +568,17 @@ impl Bluetooth {
     #[cfg(all(feature = "rfcomm", target_os = "linux"))]
     pub async fn open_rfcomm_channel(&self, address: &str, channel: u8) -> Result<RfcommChannel> {
         rfcomm::open(address, channel)
+    }
+
+    /// Open a Bluetooth Classic L2CAP channel to an address (`"AA:BB:CC:DD:EE:FF"`) on a PSM
+    /// without a [`BluetoothDevice`], the L2CAP counterpart of [`Self::open_rfcomm_channel`].
+    #[cfg(all(feature = "classic-l2cap", target_os = "linux"))]
+    pub async fn open_classic_l2cap_channel(
+        &self,
+        address: &str,
+        psm: ClassicPsm,
+    ) -> Result<ClassicL2capChannel> {
+        classic_l2cap::open(address, psm)
     }
 
     /// Open an RFCOMM stream to a Bluetooth address on a server channel through Winsock

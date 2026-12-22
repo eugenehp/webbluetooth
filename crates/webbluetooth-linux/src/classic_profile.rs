@@ -45,24 +45,29 @@ impl Stream for ProfileRegistration {
 }
 
 impl ProfileRegistration {
-    /// Register an RFCOMM profile with BlueZ.
+    /// Register an RFCOMM profile with BlueZ, on a free server channel.
     #[cfg(feature = "rfcomm")]
     pub fn register(
         bluez: &Bluez,
         service: BluetoothUuid,
         security: ClassicSecurity,
     ) -> Result<Self> {
-        Self::register_transport(bluez, service, security, Transport::Rfcomm)
+        Self::register_rfcomm(bluez, service, security)
     }
 
-    /// Register an RFCOMM profile with BlueZ.
+    /// Register an RFCOMM profile with BlueZ, on a free server channel.
+    ///
+    /// The channel is chosen here rather than left to BlueZ, which given no
+    /// channel for a UUID it does not know opens no RFCOMM listener at all and
+    /// publishes a record naming none.
     #[cfg(feature = "rfcomm")]
     pub fn register_rfcomm(
         bluez: &Bluez,
         service: BluetoothUuid,
         security: ClassicSecurity,
     ) -> Result<Self> {
-        Self::register_transport(bluez, service, security, Transport::Rfcomm)
+        let channel = crate::rfcomm::free_channel().map_err(Error::Network)?;
+        Self::register_transport(bluez, service, security, Transport::RfcommChannel(channel))
     }
 
     /// Register RFCOMM on a specific server channel.
@@ -109,7 +114,7 @@ impl ProfileRegistration {
             transport,
         });
         bluez.export(&path, handler);
-        let options = Value::dict([
+        let mut options = vec![
             ("Name".into(), Value::Str("webbluetooth".into())),
             ("Role".into(), Value::Str("server".into())),
             (
@@ -122,15 +127,17 @@ impl ProfileRegistration {
                 )),
             ),
             ("RequireAuthorization".into(), Value::Bool(false)),
-            (
-                "ServiceRecord".into(),
-                Value::bytes(&service_record(service, transport)),
-            ),
-            (
-                "Channel".into(),
-                Value::Uint16(transport.channel().unwrap_or(0) as u16),
-            ),
-        ]);
+        ];
+        // BlueZ listens on the channel or PSM named here and publishes the SDP
+        // record for it. Its `ServiceRecord` option takes the record as XML
+        // text, not SDP bytes, so the record is left to BlueZ.
+        options.push(match transport {
+            #[cfg(feature = "rfcomm")]
+            Transport::RfcommChannel(channel) => ("Channel".into(), Value::Uint16(channel.into())),
+            #[cfg(feature = "classic-l2cap")]
+            Transport::ClassicL2cap(psm) => ("PSM".into(), Value::Uint16(psm.get())),
+        });
+        let options = Value::dict(options);
         bluez
             .call(
                 "/org/bluez",
@@ -149,88 +156,6 @@ impl ProfileRegistration {
             incoming: rx,
         })
     }
-}
-
-// The SDP service record builders. A registered profile is only discoverable
-// if BlueZ is handed a record describing it, and BlueZ takes that record as raw
-// SDP bytes rather than building one itself.
-fn uuid_element(uuid: BluetoothUuid) -> Vec<u8> {
-    if let Some(value) = uuid.as_u16() {
-        vec![0x19, (value >> 8) as u8, value as u8]
-    } else {
-        let hex = uuid.as_str().replace('-', "");
-        let mut bytes = vec![0x1c];
-        for index in (0..32).step_by(2) {
-            bytes.push(u8::from_str_radix(&hex[index..index + 2], 16).unwrap_or(0));
-        }
-        bytes
-    }
-}
-
-fn sequence(body: Vec<u8>) -> Vec<u8> {
-    let mut out = vec![0x35, body.len() as u8];
-    out.extend(body);
-    out
-}
-
-fn uint16(value: u16) -> Vec<u8> {
-    vec![0x09, (value >> 8) as u8, value as u8]
-}
-
-fn uint8(value: u8) -> Vec<u8> {
-    vec![0x08, value]
-}
-
-fn attribute(id: u16, value: Vec<u8>) -> Vec<u8> {
-    let mut out = vec![0x09, (id >> 8) as u8, id as u8];
-    out.extend(value);
-    out
-}
-
-fn service_record(service: BluetoothUuid, transport: Transport) -> Vec<u8> {
-    let service_class = sequence(uuid_element(service));
-    let mut protocol = Vec::new();
-    let l2cap = sequence({
-        // The variant exists only with `classic-l2cap`; an RFCOMM-only build
-        // has no PSM to publish.
-        #[cfg_attr(not(feature = "classic-l2cap"), allow(unused_mut))]
-        let mut body = uuid_element(BluetoothUuid::from_u16(0x0100));
-        // Irrefutable in a build with no RFCOMM, where it is the only transport.
-        #[cfg(feature = "classic-l2cap")]
-        #[allow(irrefutable_let_patterns)]
-        if let Transport::ClassicL2cap(psm) = transport {
-            body.extend(uint16(psm.get()));
-        }
-        body
-    });
-    protocol.extend(l2cap);
-    let rfcomm_channel: Option<u8> = match transport {
-        #[cfg(feature = "rfcomm")]
-        Transport::Rfcomm => Some(0),
-        #[cfg(feature = "rfcomm")]
-        Transport::RfcommChannel(channel) => Some(channel),
-        #[cfg(feature = "classic-l2cap")]
-        Transport::ClassicL2cap(_) => None,
-    };
-    if let Some(channel) = rfcomm_channel {
-        protocol.extend(sequence({
-            let mut body = uuid_element(BluetoothUuid::from_u16(0x0003));
-            body.extend(uint8(channel));
-            body
-        }));
-    }
-    let protocol = sequence(protocol);
-    let mut record = attribute(0x0001, service_class);
-    record.extend(attribute(0x0004, protocol));
-    record.extend(attribute(
-        0x0009,
-        sequence(sequence({
-            let mut body = uuid_element(service);
-            body.extend(uint16(0x0100));
-            body
-        })),
-    ));
-    record
 }
 
 impl ProfileRegistration {
@@ -267,22 +192,9 @@ struct ProfileHandler {
 #[derive(Clone, Copy)]
 enum Transport {
     #[cfg(feature = "rfcomm")]
-    Rfcomm,
-    #[cfg(feature = "rfcomm")]
     RfcommChannel(u8),
     #[cfg(feature = "classic-l2cap")]
     ClassicL2cap(webbluetooth_core::ClassicPsm),
-}
-
-impl Transport {
-    /// The pinned RFCOMM server channel, if there is one.
-    fn channel(self) -> Option<u8> {
-        match self {
-            #[cfg(feature = "rfcomm")]
-            Self::RfcommChannel(channel) => Some(channel),
-            _ => None,
-        }
-    }
 }
 
 impl crate::dbus::connection::ObjectHandler for ProfileHandler {
@@ -325,23 +237,35 @@ impl ProfileHandler {
                 format!("could not duplicate NewConnection FD: {error}"),
             )
         })?;
+        if let Err(errno) = crate::sys::set_blocking(fd) {
+            unsafe { crate::sys::close(fd) };
+            return Err((
+                "org.bluez.Error.Rejected".into(),
+                format!("could not make the NewConnection FD blocking (errno {errno})"),
+            ));
+        }
+        // The device's object path ends in `dev_AA_BB_CC_DD_EE_FF`.
+        let peer = call
+            .body
+            .first()
+            .and_then(Value::as_str)
+            .and_then(|path| path.rsplit('/').next())
+            .and_then(|name| name.strip_prefix("dev_"))
+            .map(|address| address.replace('_', ":"))
+            .unwrap_or_default();
         let (sink, wrapper, incoming) = webbluetooth_core::l2cap::sink();
         let _ = self.security;
         let result = match self.transport {
-            // Both RFCOMM forms yield the same channel; they differ only in
-            // whether BlueZ picked the channel number or we pinned it, and an
-            // adopted FD reports whichever one was used.
             #[cfg(feature = "rfcomm")]
-            Transport::Rfcomm | Transport::RfcommChannel(_) => {
-                let number = self.transport.channel().unwrap_or(0);
-                let channel = Channel::adopt_fd(fd, number, String::new(), sink);
+            Transport::RfcommChannel(number) => {
+                let channel = Channel::adopt_fd(fd, number, peer, sink);
                 Ok(ProfileChannel::Rfcomm(RfcommChannel::new(
                     channel, wrapper, incoming,
                 )))
             }
             #[cfg(feature = "classic-l2cap")]
             Transport::ClassicL2cap(psm) => {
-                let channel = ClassicL2capChannelImpl::adopt_fd(fd, psm, String::new(), sink);
+                let channel = ClassicL2capChannelImpl::adopt_fd(fd, psm, peer, sink);
                 Ok(ProfileChannel::ClassicL2cap(ClassicL2capChannel::new(
                     channel, wrapper, incoming,
                 )))
@@ -373,13 +297,5 @@ mod tests {
                 NEXT_PROFILE.fetch_add(1, Ordering::Relaxed)
             )
         );
-    }
-
-    #[cfg(feature = "rfcomm")]
-    #[test]
-    fn rfcomm_record_contains_service_and_protocol_attributes() {
-        let bytes = service_record(BluetoothUuid::from_u16(0x1101), Transport::RfcommChannel(3));
-        assert!(bytes.windows(2).any(|pair| pair == [0x00, 0x01]));
-        assert!(bytes.contains(&0x03));
     }
 }

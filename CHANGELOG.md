@@ -9,6 +9,42 @@
   Winsock read `btAddr` from padding six bytes early, and `port` and `serviceClassId` were also
   misplaced. Listening was affected the same way. The backend now uses the packed `SOCKADDR_BTH`
   from `windows-sys`. The address byte order was already right (#1).
+- Linux: SDP queries left `MaximumAttributeByteCount` out of the request, so a peer that checks
+  the syntax refused them. Parsing the answer also failed: the records' enclosing sequence was
+  read as a record, and sequence lengths were decoded from the wrong byte. A response split by
+  continuation state is now joined before it is parsed, all three sequence length forms are
+  read, and a peer's error response is reported with its reason. Found by laris/webbluetooth,
+  whose captured Windows record is now a test.
+- Linux: Classic profile servers (`register_classic_profile`, `register_classic_profile_channel`,
+  `register_classic_l2cap_profile`) never delivered a connection. Four faults, each fatal alone:
+  - The D-Bus handshake never sent `NEGOTIATE_UNIX_FD`, so the bus refused to forward the
+    descriptor BlueZ hands each connection over as, and BlueZ dropped the link. Acquired
+    characteristics (`AcquireWrite`, `AcquireNotify`) come over the same way.
+  - Our SDP record went to BlueZ as bytes, but `ServiceRecord` takes XML text, so BlueZ discarded
+    it. BlueZ now writes the record from the `Channel` or `PSM` it is given. L2CAP profiles were
+    never given a `PSM`, so nothing listened on one.
+  - With no channel, BlueZ opens no RFCOMM listener for a UUID it does not know. A free channel
+    is now found before registering.
+  - BlueZ passes the descriptor non-blocking, and the first read failed with `EAGAIN`.
+
+  Accepted channels also now report the peer's address. Checked over the air between two Linux
+  machines, for RFCOMM and L2CAP: SDP lookup, connect, and an echoed message.
+
+### Added
+
+- macOS: `Bluetooth::query_sdp(address, service)` (`apple-classic`), with the same signature
+  and records as on Linux, so the channel a peer serves a profile on can be found before
+  `open_rfcomm_channel`. It needs no pairing. `rfcomm_macos` takes a service UUID in place of a
+  channel, and with `--ping` checks an echo. Current macOS never calls the query's completion
+  callback, so the end of the query is taken from the link going down; see `PLATFORMS.md`.
+- `SdpServiceRecord` implements `FromIterator<(u16, SdpDataElement)>`, for records a platform
+  has already decoded.
+- Linux: `Bluetooth::open_classic_l2cap_channel(address, psm)`, the L2CAP counterpart of
+  `open_rfcomm_channel`, for a Classic peer that never appears in an LE scan.
+- Linux: `ProfileChannel` and `ProfileRegistration` are exported, so the connections a registered
+  profile yields can be matched without depending on `webbluetooth-linux`.
+- The `classic_linux` example serves a profile on one machine and finds and dials it over SDP from
+  another, over RFCOMM or L2CAP.
 
 ## 0.0.6 — 2026-12-07
 

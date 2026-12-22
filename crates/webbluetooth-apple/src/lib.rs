@@ -72,6 +72,9 @@ pub mod peripheral;
 /// RFCOMM over IOBluetooth. **macOS only**, behind `rfcomm`.
 #[cfg(all(target_os = "macos", feature = "rfcomm"))]
 pub mod rfcomm;
+/// SDP queries over IOBluetooth. **macOS only**, behind `apple-classic`.
+#[cfg(all(target_os = "macos", feature = "apple-classic"))]
+pub mod sdp;
 
 use std::sync::Arc;
 

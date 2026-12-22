@@ -6,6 +6,10 @@
 //! # Open channel 1 on one of them, by address or by name.
 //! cargo run -p webbluetooth --example rfcomm_macos --features rfcomm -- AA:BB:CC:DD:EE:FF 1
 //! cargo run -p webbluetooth --example rfcomm_macos --features rfcomm -- "Some Headset" 1
+//! # Find the channel of a service over SDP instead, send a message and wait
+//! # for it to come back, as the `classic_linux` example's server echoes.
+//! cargo run -p webbluetooth --example rfcomm_macos --features rfcomm -- \
+//!     AA:BB:CC:DD:EE:FF 6e4a1f3c-2b7d-4c55-9a1e-0f3b5d7c9e21 --ping
 //! ```
 //!
 //! Not part of Web Bluetooth, and not CoreBluetooth either: Bluetooth Classic
@@ -44,7 +48,10 @@ async fn run() -> webbluetooth::Result<()> {
     let bluetooth = Bluetooth::shared();
     let paired = bluetooth.paired_devices().await?;
 
-    let mut args = std::env::args().skip(1);
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let ping = args.iter().any(|arg| arg == "--ping");
+    args.retain(|arg| arg != "--ping");
+    let mut args = args.into_iter();
     let Some(wanted) = args.next() else {
         println!("{} paired Bluetooth Classic device(s):", paired.len());
         for device in &paired {
@@ -64,12 +71,7 @@ async fn run() -> webbluetooth::Result<()> {
         }
         return Ok(());
     };
-    let channel: u8 = match args.next() {
-        Some(arg) => arg
-            .parse()
-            .unwrap_or_else(|_| panic!("not a channel: {arg}")),
-        None => 1,
-    };
+    let which = args.next().unwrap_or_else(|| "1".into());
 
     // A name is resolved to its address here, so the open itself is by
     // address and cannot land on a different device of the same name.
@@ -80,11 +82,49 @@ async fn run() -> webbluetooth::Result<()> {
         .map(|a| a.to_string())
         .unwrap_or(wanted);
 
+    // A channel number, or a service UUID to look the channel up by.
+    let channel: u8 = match which.parse() {
+        Ok(channel) => channel,
+        Err(_) => {
+            let service = webbluetooth::BluetoothUuid::parse(&which)
+                .unwrap_or_else(|_| panic!("neither a channel nor a service UUID: {which}"));
+            println!("asking {address} over SDP for {}…", service.as_str());
+            let records = bluetooth.query_sdp(&address, service).await?;
+            println!("{} matching SDP record(s)", records.len());
+            records
+                .iter()
+                .find_map(|record| record.rfcomm_channel())
+                .unwrap_or_else(|| {
+                    eprintln!("no record names an RFCOMM channel");
+                    std::process::exit(1);
+                })
+        }
+    };
+
     println!("opening RFCOMM channel {channel} on {address}…");
     let rfcomm = bluetooth.open_rfcomm_channel(&address, channel).await?;
+    let mut incoming = rfcomm.take_incoming().expect("first take");
+    if ping {
+        let message = b"ping from macOS";
+        rfcomm.send(message)?;
+        let mut echoed = Vec::new();
+        while echoed.len() < message.len() {
+            let next = incoming.next();
+            match webbluetooth::timeout(std::time::Duration::from_secs(10), next).await {
+                Ok(Some(bytes)) => echoed.extend_from_slice(&bytes),
+                _ => break,
+            }
+        }
+        rfcomm.close();
+        if echoed != message {
+            eprintln!("echo mismatch: {echoed:?} (closed: {:?})", rfcomm.closed());
+            std::process::exit(1);
+        }
+        println!("echo matched ({} B)", echoed.len());
+        return Ok(());
+    }
     println!("open. Ctrl-C to stop.");
 
-    let mut incoming = rfcomm.take_incoming().expect("first take");
     while let Some(bytes) = incoming.next().await {
         let hex: Vec<String> = bytes.iter().take(32).map(|b| format!("{b:02x}")).collect();
         println!("{:>4} B  {}", bytes.len(), hex.join(" "));

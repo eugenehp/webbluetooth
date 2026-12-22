@@ -69,6 +69,17 @@ nothing:
 
 There is no RFCOMM listener on macOS yet.
 
+**SDP on macOS** (`Bluetooth::query_sdp`, `apple-classic`) needs no pairing and no
+entitlement, and was checked against a Linux peer serving this crate's
+`classic_linux` example. IOBluetooth's `performSDPQuery:` no longer calls the
+target's `sdpQueryComplete:status:`: it runs the query through CoreBluetooth's
+`CBClassicManager` and logs `This currently won't trigger SDP delegate` (macOS
+27.2). The records still arrive, so the end of the query is read off the link
+instead. The device connects for the query and disconnects once it is done.
+From the same unsigned binary, the older paths that page a device
+(`openConnection`, pairing through `blueutil`) timed out without reaching the
+radio, while the SDP query went through.
+
 **How the macOS backend is tested.** Alongside the real-hardware run below, the
 far end is mocked so it can be tested anywhere: `rfcomm_mock.rs` synthesises an
 `IOBluetoothDevice` and an `IOBluetoothRFCOMMChannel` at run time, as the

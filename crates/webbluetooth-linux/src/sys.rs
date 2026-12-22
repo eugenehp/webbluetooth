@@ -80,7 +80,13 @@ pub fn bluetooth_u16_option(fd: c_int, option: c_int) -> Option<u16> {
     let mut value = 0u16;
     let mut length = std::mem::size_of::<u16>() as u32;
     let rc = unsafe {
-        bluetooth_getsockopt(fd, SOL_BLUETOOTH, option, (&raw mut value).cast(), &mut length)
+        bluetooth_getsockopt(
+            fd,
+            SOL_BLUETOOTH,
+            option,
+            (&raw mut value).cast(),
+            &mut length,
+        )
     };
     (rc == 0 && value > 0).then_some(value)
 }
@@ -105,7 +111,11 @@ pub unsafe fn write(fd: c_int, buf: *const u8, count: usize) -> isize {
 /// (an encrypted link: the central pairs or uses its bond before the channel
 /// opens) or `BT_SECURITY_LOW` (none, the kernel's default).
 pub fn set_le_security(fd: c_int, encryption_required: bool) -> Result<(), i32> {
-    let level = if encryption_required { BT_SECURITY_MEDIUM } else { BT_SECURITY_LOW };
+    let level = if encryption_required {
+        BT_SECURITY_MEDIUM
+    } else {
+        BT_SECURITY_LOW
+    };
     let value = [level, 0];
     let result = unsafe {
         bluetooth_setsockopt(
@@ -206,6 +216,25 @@ unsafe extern "C" {
     pub fn bind(fd: c_int, addr: *const core::ffi::c_void, len: u32) -> c_int;
     pub fn getsockname(fd: c_int, addr: *mut core::ffi::c_void, len: *mut u32) -> c_int;
     fn poll(fds: *mut PollFd, nfds: core::ffi::c_ulong, timeout: c_int) -> c_int;
+    fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
+}
+
+/// Clear `O_NONBLOCK` on a descriptor another process opened.
+///
+/// BlueZ hands profile connections over non-blocking, and the reader threads
+/// here make plain blocking reads, which on such a descriptor fail at once with
+/// `EAGAIN` instead of waiting for data.
+pub fn set_blocking(fd: c_int) -> Result<(), i32> {
+    const F_GETFL: c_int = 3;
+    const F_SETFL: c_int = 4;
+    // The asm-generic value, which every architecture this crate builds for
+    // uses; Alpha, MIPS, PA-RISC and SPARC differ.
+    const O_NONBLOCK: c_int = 0o4000;
+    let flags = unsafe { fcntl(fd, F_GETFL) };
+    if flags < 0 || unsafe { fcntl(fd, F_SETFL, flags & !O_NONBLOCK) } < 0 {
+        return Err(errno());
+    }
+    Ok(())
 }
 
 /// Parse `AA:BB:CC:DD:EE:FF` into wire order.

@@ -1,9 +1,9 @@
 //! RFCOMM over Linux's Bluetooth socket API.
 
 use crate::sys::{
-    accept, bind, close, connect, errno, format_address, listen as sys_listen, parse_address, read,
-    set_classic_security, shutdown, socket, write, SockAddrRc, AF_BLUETOOTH, BDADDR_ANY,
-    BTPROTO_RFCOMM, ECONNRESET, EINTR, SHUT_RDWR, SOCK_STREAM,
+    accept, bind, close, connect, errno, format_address, getsockname, listen as sys_listen,
+    parse_address, read, set_classic_security, shutdown, socket, write, SockAddrRc, AF_BLUETOOTH,
+    BDADDR_ANY, BTPROTO_RFCOMM, ECONNRESET, EINTR, SHUT_RDWR, SOCK_STREAM,
 };
 use futures_channel::mpsc;
 use futures_core::Stream;
@@ -291,6 +291,44 @@ pub fn open_with_security(
     let channel = Channel::connect_with_security(address, channel, security, channel_sink)
         .map_err(webbluetooth_core::Error::Network)?;
     Ok(RfcommChannel::new(channel, sink, incoming))
+}
+
+/// An RFCOMM server channel nothing on this host is listening on.
+///
+/// Listening on channel 0 makes the kernel take the lowest free channel, which
+/// `getsockname` then reports. The socket is closed before this returns, so the
+/// channel is free rather than reserved: the next listener to bind it gets it.
+pub fn free_channel() -> Result<u8, String> {
+    let fd = unsafe { socket(AF_BLUETOOTH, SOCK_STREAM, BTPROTO_RFCOMM) };
+    if fd < 0 {
+        return Err(format!(
+            "could not create RFCOMM socket (errno {})",
+            errno()
+        ));
+    }
+    let socket = Socket(fd);
+    let mut address = SockAddrRc {
+        family: AF_BLUETOOTH as u16,
+        bdaddr: BDADDR_ANY,
+        channel: 0,
+    };
+    let mut length = std::mem::size_of::<SockAddrRc>() as u32;
+    if unsafe {
+        bind(
+            socket.0,
+            (&raw const address).cast(),
+            std::mem::size_of::<SockAddrRc>() as u32,
+        )
+    } < 0
+        || unsafe { sys_listen(socket.0, 1) } < 0
+        || unsafe { getsockname(socket.0, (&raw mut address).cast(), &mut length) } < 0
+    {
+        return Err(format!("no free RFCOMM channel (errno {})", errno()));
+    }
+    match address.channel {
+        0 => Err("the kernel assigned no RFCOMM channel".into()),
+        channel => Ok(channel),
+    }
 }
 
 /// Listen for incoming RFCOMM connections on a server channel.
